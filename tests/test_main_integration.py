@@ -221,3 +221,17 @@ class MainIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.main.record_voice_activity(member, SimpleNamespace(channel=None), SimpleNamespace(channel=object()))
         self.assertGreater(self.db.root['exp_data']['99']['last_activity'], 0)
         self.assertEqual(self.db.root['exp_data']['99'].get('exp', 0), 0)
+
+    async def test_startup_installs_role_editor_alongside_existing_commands(self):
+        m = self.main
+        m.start_web_app = AsyncMock()
+        m._safe_start = AsyncMock()
+        original = {c.name for c in m.bot.tree.get_commands()}
+        await m._main()
+        registered = {c.name for c in m.bot.tree.get_commands()}
+        self.assertTrue(original <= registered)
+        self.assertTrue({'역할수정채널지정', '역할수정게임', '역할수정mbti', '입장검사'} <= registered)
+        self.assertLessEqual(len(registered), 100)
+        for command in m.bot.tree.get_commands():
+            command.to_dict(m.bot.tree)
+        m._safe_start.assert_awaited_once()
