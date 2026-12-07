@@ -24,6 +24,7 @@ import functools
 import pytz
 import aiohttp
 from onboarding import install as install_onboarding
+from role_editor import install as install_role_editor
 from activity_ui import build_activity, completion_embed
 from runtime_safety import daily_mission, mark_operation, failure_message
 from season_safety import MutationGate, SeasonBusy, SettlementService, ConfirmView
@@ -4900,6 +4901,7 @@ async def _main():
                                                 format_nickname=format_admission_nickname,
                                                 base_nickname=strip_title_suffix,
                                                 last_activity=get_departure_last_activity)
+    await install_role_editor(bot, onboarding_service)
     # 이후 디스코드 로그인 루프 진입
     await _safe_start()
 
