@@ -1831,6 +1831,27 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 
 
 # ---- on_ready ----
+NORMAL_PRESENCE = "제가 오프라인이라면, 서버장에게 말해주세요!"
+
+
+@tasks.loop(seconds=30)
+async def response_status_task():
+    # Presence is a Gateway status update. It never calls a blocked HTTP route.
+    if not bot.is_ready():
+        return
+    remaining = delivery.remaining()
+    status = NORMAL_PRESENCE
+    if remaining:
+        resume = datetime.now(KST) + timedelta(seconds=remaining)
+        status = f"Discord 응답 지연 · {resume:%H:%M:%S} KST 재개 예정"
+    if getattr(bot, "_delivery_status", NORMAL_PRESENCE) != status:
+        try:
+            await bot.change_presence(activity=discord.Game(status))
+            bot._delivery_status = status
+        except Exception:
+            logging.exception("[discord] status update failed")
+
+
 @bot.event
 async def on_ready():
 
@@ -1843,7 +1864,10 @@ async def on_ready():
 
     print(f"✅ {bot.user} 온라인")
     logging.info(f"[ready] logged in as {bot.user} (id={bot.user.id})")
-    await bot.change_presence(activity=discord.Game("제가 오프라인이라면, 서버장에게 말해주세요!"))
+    await bot.change_presence(activity=discord.Game(NORMAL_PRESENCE))
+    bot._delivery_status = NORMAL_PRESENCE
+    if not response_status_task.is_running():
+        response_status_task.start()
     
     # 3) 슬래시 커맨드 동기화: 최초 1회만
     if not getattr(bot, "_synced", False):
@@ -2062,6 +2086,11 @@ async def voice_xp_task():
                 if member.bot:
                     continue
                 try:
+                    await SEASON_GATE.wait_available()
+                except SeasonBusy:
+                    # A real settlement can take longer than a routine check.
+                    return
+                try:
                     uid = str(member.id)
                     if not xp_enabled:
                         await touch_member_activity(uid)
@@ -2136,6 +2165,10 @@ async def repeat_vc_mission_task():
                 continue
 
             for member in humans:
+                try:
+                    await SEASON_GATE.wait_available()
+                except SeasonBusy:
+                    return
                 uid = str(member.id)
                 reward_due = False
                 new_level = prev_level = 1
@@ -4717,6 +4750,8 @@ async def readiness(_request):
             "ready": ready,
             "commit": os.getenv("RENDER_GIT_COMMIT", "local"),
             "commands_synced": bool(getattr(bot, "_synced", False)),
+            "discord_retry_after_seconds": delivery.remaining(),
+            "attendance_pending_results": len(delivery.pending),
             "season_tasks_running": season_transition_task.is_running() and season_boundary_task.is_running(),
             "discord_user": str(bot.user) if bot.user else None,
             "guild_count": len(bot.guilds),

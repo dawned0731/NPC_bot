@@ -7,7 +7,7 @@ from pathlib import Path
 import socket
 import sys
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 import firebase_admin
@@ -49,7 +49,8 @@ class MainIntegrationTests(unittest.IsolatedAsyncioTestCase):
         start(patch('season_runtime.datetime', Clock))
         start(patch('season_policy.datetime', Clock))
         self.channel = SimpleNamespace(send=AsyncMock(), permissions_for=lambda m: SimpleNamespace(view_channel=True, send_messages=True, embed_links=True))
-        self.guild = SimpleNamespace(id=1, me=object(), owner_id=1, members=[], get_channel=lambda i: self.channel)
+        self.guild = SimpleNamespace(id=1, me=object(), owner_id=1, members=[], get_channel=lambda i: self.channel,
+                                     get_channel_or_thread=lambda i: self.channel)
         self.main.ensure_guild_member_cache_complete = AsyncMock(return_value=(True, ''))
 
     async def asyncTearDown(self):
@@ -60,6 +61,7 @@ class MainIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     def interaction(self, command='출석'):
         return SimpleNamespace(extras={}, guild=self.guild, channel=self.channel, command=SimpleNamespace(name=command),
+            created_at=datetime.now(KST), is_expired=lambda: False, channel_id=123,
             user=SimpleNamespace(id=42, bot=False, display_name='테스트', display_avatar=SimpleNamespace(url='https://example.com/a.png')),
             response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
             followup=SimpleNamespace(send=AsyncMock()), edit_original_response=AsyncMock())
@@ -172,6 +174,87 @@ class MainIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.channel.send.assert_not_awaited()
         m.delivery.sender.cancel()
         await asyncio.gather(m.delivery.sender, return_exceptions=True)
+
+    async def test_48_minute_limit_and_second_429_resend_only_once(self):
+        m = self.main
+        i = self.interaction()
+        self.guild.get_member = lambda uid: i.user
+        i.response.defer.side_effect = self.http_error(retry=2908)
+        self.channel.send.side_effect = [self.http_error(retry=1805), None]
+        m.update_role_and_nick = AsyncMock()
+        m.get_channel_from_cfg = AsyncMock(return_value=None)
+        self.db.root['exp_data']['42']['exp'] = 0
+        seconds = 0
+        delays = []
+
+        async def advance(delay):
+            nonlocal seconds
+            delays.append(delay)
+            seconds += delay
+            i.created_at -= timedelta(seconds=delay)
+
+        with patch('discord_delivery.time', SimpleNamespace(monotonic=lambda: seconds)), \
+                patch('discord_delivery.asyncio.sleep', side_effect=advance):
+            await m.attend.callback(i)
+            await asyncio.gather(*m.delivery.pending.values())
+        self.assertEqual(delays, [2908.25, 1805.25])
+        self.assertEqual(self.channel.send.await_count, 2)
+        self.assertIn('요청 당시', self.channel.send.await_args.kwargs['content'])
+        self.assertEqual(self.db.root['exp_data']['42']['exp'], 12000)
+        self.assertEqual(self.db.root[m.ATTENDANCE_DB_KEY]['42']['total_days'], 1)
+        self.assertFalse(m.delivery.pending)
+
+    async def test_expired_webhook_uses_original_channel_no_stale_recovery_button(self):
+        m = self.main
+        i = self.interaction()
+        self.guild.get_member = lambda uid: i.user
+        i.created_at -= timedelta(days=1)
+        i.is_expired = lambda: True
+        i.followup.send.side_effect = self.http_error(retry=0)
+        embed = m.discord.Embed(title='출석 완료')
+        for name in ('출석 기록', '오늘 받은 경험치', '레벨', '연속 출석 복구'):
+            embed.add_field(name=name, value='기록')
+        await m.delivery.result(i, True, embed=embed, view=m.discord.ui.View())
+        await asyncio.gather(*m.delivery.pending.values())
+        i.edit_original_response.assert_not_awaited()
+        self.channel.send.assert_awaited_once()
+        payload = self.channel.send.await_args.kwargs
+        self.assertNotIn('view', payload)
+        self.assertEqual(len(payload['embed'].fields), 3)
+        self.assertIn('출석 기록', payload['embed'].title)
+
+    async def test_rate_limit_status_restores_after_cooldown(self):
+        m = self.main
+        m.bot.is_ready = lambda: True
+        m.bot.change_presence = AsyncMock()
+        m.delivery.limited(self.http_error(retry=2908), callback=True)
+        await m.response_status_task.coro()
+        self.assertIn('재개 예정', m.bot.change_presence.await_args.kwargs['activity'].name)
+        m.delivery.rest_until = 0
+        await m.response_status_task.coro()
+        self.assertEqual(m.bot.change_presence.await_args.kwargs['activity'].name, m.NORMAL_PRESENCE)
+
+    async def test_voice_ticks_wait_for_short_periodic_season_check(self):
+        m = self.main
+        self.guild.voice_channels = [SimpleNamespace(id=9999, category=None, members=[
+            SimpleNamespace(id=n, bot=False, display_name=str(n)) for n in range(50, 55)])]
+        self.guild.stage_channels = []
+        m.get_channel_from_cfg = AsyncMock(return_value=None)
+        m.update_role_and_nick = AsyncMock()
+        m.aseason_xp_enabled = AsyncMock(return_value=True)
+        m.aget_guild_config = AsyncMock(return_value={})
+        with patch.object(type(m.bot), 'guilds', new=property(lambda _: [self.guild])):
+            async with m.SEASON_GATE.exclusive():
+                voice = asyncio.create_task(m.voice_xp_task.coro())
+                mission = asyncio.create_task(m.repeat_vc_mission_task.coro())
+                await asyncio.sleep(0)
+                self.assertFalse(voice.done())
+                self.assertFalse(mission.done())
+            await asyncio.gather(voice, mission)
+        for uid in range(50, 55):
+            record = self.db.root['exp_data'][str(uid)]
+            self.assertEqual(record['voice_minutes'], 1)
+            self.assertEqual(record['_mission']['repeat_vc']['minutes'], 1)
 
     async def test_vc_rewards_grouped_and_no_lost_xp_on_429(self):
         m = self.main
