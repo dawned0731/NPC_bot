@@ -77,6 +77,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.xp = copy.deepcopy(updates['exp_data/42'])
         self.env = dict(discord=discord, logging=logging, datetime=Clock, KST=timezone.utc,
                         delivery=DiscordDelivery(lambda error: None),
+                        SEASON_GATE=SimpleNamespace(wait_available=AsyncMock()),
                         time=SimpleNamespace(time=lambda: self.clock.value.timestamp()),
                         get_user_state_lock=lambda uid: self.lock,
                         aget_user_exp=AsyncMock(side_effect=lambda uid: copy.deepcopy(self.xp)),
