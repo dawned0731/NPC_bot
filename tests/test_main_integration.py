@@ -234,6 +234,34 @@ class MainIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await m.response_status_task.coro()
         self.assertEqual(m.bot.change_presence.await_args.kwargs['activity'].name, m.NORMAL_PRESENCE)
 
+    async def test_level100_rechecks_balance_after_season_probe(self):
+        m = self.main
+        Clock.value = datetime(2026, 11, 20, 10, tzinfo=KST)
+        self.db.root['season_state'].update(settled=False, status='regular')
+        self.db.root['season_rewards']['2026_fall'] = {'title_name': '가을 기록'}
+        member = self.interaction().user
+        member.guild = self.guild
+        member.send = AsyncMock()
+        started = asyncio.Event()
+        wait_available = m.SEASON_GATE.wait_available
+
+        async def wait_for_probe():
+            started.set()
+            await wait_available()
+
+        with patch.object(m.SEASON_GATE, 'wait_available', wait_for_probe):
+            async with m.SEASON_GATE.exclusive():
+                task = asyncio.create_task(m.maybe_award_level100(member, 100, reason='voice_xp'))
+                await asyncio.wait_for(started.wait(), timeout=2)
+                self.assertFalse(task.done())
+                self.db.root['exp_data']['42']['exp'] = 0
+            self.assertEqual((await task)['reason'], 'season_or_balance_changed')
+        member.send.assert_not_awaited()
+        self.db.root['exp_data']['42']['exp'] = m.SEASON_TOTAL_XP_TO_MAX
+        self.assertTrue((await m.maybe_award_level100(member, 100, reason='attendance'))['awarded'])
+        self.assertFalse((await m.maybe_award_level100(member, 100, reason='voice_xp'))['awarded'])
+        member.send.assert_awaited_once()
+
     async def test_voice_ticks_wait_for_short_periodic_season_check(self):
         m = self.main
         self.guild.voice_channels = [SimpleNamespace(id=9999, category=None, members=[

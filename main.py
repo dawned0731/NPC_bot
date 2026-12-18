@@ -1581,6 +1581,8 @@ async def maybe_award_level100(member: discord.Member, level: int, *, reason: st
             "reward_given": True,
         }
 
+    # The periodic season check can start between the XP commit and this award.
+    await SEASON_GATE.wait_available()
     async with get_user_state_lock(uid):
         # 잠금을 기다리는 사이 다른 루틴이 지급을 끝냈을 수 있습니다.
         if cache_key in _LEVEL100_AWARD_CACHE:
