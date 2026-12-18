@@ -23,6 +23,16 @@ class MutationGate:
         self.count = 0
         self.idle = asyncio.Event()
         self.idle.set()
+        self.available = asyncio.Event()
+        self.available.set()
+
+    async def wait_available(self, timeout=5):
+        """Let check-ins ride out short periodic checks, never bypass a reset."""
+        if self.owner is not None and self.owner is not asyncio.current_task():
+            try:
+                await asyncio.wait_for(self.available.wait(), timeout)
+            except asyncio.TimeoutError as exc:
+                raise SeasonBusy() from exc
 
     @asynccontextmanager
     async def member(self, lock):
@@ -49,11 +59,13 @@ class MutationGate:
         if self.owner is not None:
             raise SeasonBusy()
         self.owner = asyncio.current_task()
+        self.available.clear()
         try:
             await self.idle.wait()
             yield
         finally:
             self.owner = None
+            self.available.set()
 
 
 def fingerprint(state, reward, data):

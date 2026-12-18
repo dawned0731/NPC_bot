@@ -1,4 +1,5 @@
 from activity_guard import inactive_candidate
+from discord_delivery import DiscordDelivery
 import season_policy
 from season_storage import commit_updates, protected
 from contextlib import asynccontextmanager
@@ -1468,9 +1469,15 @@ async def apply_member_title(member: discord.Member, level: int) -> bool:
         new_nick = generate_nickname_with_title(member.display_name, title_text)
         if member.display_name == new_nick:
             return True
+        if delivery.paused():
+            _PENDING_TITLES.add((member.guild.id, member.id))
+            return False
         await member.edit(nick=new_nick, reason="시즌패스 칭호 갱신")
+        _PENDING_TITLES.discard((member.guild.id, member.id))
         return True
     except Exception as e:
+        if delivery.limited(e):
+            _PENDING_TITLES.add((member.guild.id, member.id))
         logging.warning(f"[title] nickname update failed uid={getattr(member, 'id', '?')}: {e!r}")
         return False
 
@@ -1797,6 +1804,10 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
     if interaction.extras.get("onboarding_error_handled"):
         return
     original = getattr(error, "original", error)
+    if delivery.limited(original) or interaction.extras.get("attendance_unacknowledged"):
+        # A rejected callback has no valid webhook. Do not compound a 429.
+        failure_message(interaction, original)
+        return
     error_name = type(original).__name__
     if isinstance(original, SeasonBusy):
         message = str(original)
@@ -2079,7 +2090,7 @@ async def voice_xp_task():
                             guild, cfg, "levelup_channel_id", LEVELUP_ANNOUNCE_CHANNEL
                         )
                         if announce:
-                            await announce.send(
+                            await delivery.notify(announce,
                                 f"🎉 {member.display_name} 님이 시즌 Lv.{new_level} 에 도달했습니다! 🎊",
                                 allowed_mentions=ALLOW_NO_PING,
                             )
@@ -2115,6 +2126,7 @@ async def repeat_vc_mission_task():
         afk_ids = _cfg_get(cfg, "voice", "afk_channel_ids", default=AFK_CHANNEL_IDS) or []
         afk_ids = [int(x) for x in afk_ids if str(x).isdigit()]
         voice_like_channels = list(guild.voice_channels) + list(getattr(guild, "stage_channels", []))
+        notices = []
 
         for vc in voice_like_channels:
             if vc.id in afk_ids:
@@ -2168,20 +2180,34 @@ async def repeat_vc_mission_task():
                         if new_level >= SEASON_MAX_LEVEL:
                             await maybe_award_level100(member, new_level, reason="repeat_vc_mission")
 
-                        log = await get_channel_from_cfg(guild, cfg, "log_channel_id", LOG_CHANNEL_ID)
-                        if log:
-                            await log.send(
-                                f"[🧾 로그] {member.display_name} 님이 반복 VC 미션 완료! "
-                                f"+{season_policy.reward(REPEAT_VC_EXP_REWARD)}XP",
-                                allowed_mentions=ALLOW_NO_PING,
-                            )
+                        notices.append(
+                            f"[🧾 로그] {member.display_name} 님이 반복 VC 미션 완료! "
+                            f"+{season_policy.reward(REPEAT_VC_EXP_REWARD)}XP"
+                        )
                 except Exception as e:
                     logging.exception(f"[repeat_vc_mission] uid={uid} error: {e}")
+        if notices:
+            log = await get_channel_from_cfg(guild, cfg, "log_channel_id", LOG_CHANNEL_ID)
+            if log:
+                for offset in range(0, len(notices), 15):
+                    await delivery.notify(log, "\n".join(notices[offset:offset + 15]), allowed_mentions=ALLOW_NO_PING)
+
+
+_PENDING_TITLES = set()
 
 
 @tasks.loop(seconds=60)
 @guard_background_task("voice_count_channel")
 async def voice_count_channel_task():
+    # Recompute from current XP and equipped title, never replay an old nickname.
+    for key in list(_PENDING_TITLES)[:5]:
+        if delivery.paused():
+            return
+        _PENDING_TITLES.discard(key)
+        guild = bot.get_guild(key[0])
+        member = guild.get_member(key[1]) if guild else None
+        if member:
+            await update_role_and_nick(member, 1)
     for guild in bot.guilds:
         try:
             cfg = await aget_guild_config(guild.id)
@@ -2201,9 +2227,10 @@ async def voice_count_channel_task():
                         continue
                     count = sum(1 for member in role.members if not member.bot)
                     new_name = _replace_count_suffix(channel.name, count)
-                    if new_name and new_name != channel.name:
+                    if new_name and new_name != channel.name and not delivery.paused():
                         await channel.edit(name=new_name, reason="역할 인원수 자동 반영")
                 except Exception as e:
+                    delivery.limited(e)
                     logging.warning(f"[voice-count] item update failed guild={guild.id}: {e!r}")
         except Exception as e:
             logging.exception(f"[voice-count] guild={guild.id} error: {e}")
@@ -2334,7 +2361,7 @@ async def on_message(message):
             )
             if announce:
                 try:
-                    await announce.send(
+                    await delivery.notify(announce,
                         f"🎉 {message.author.display_name} 님이 시즌 Lv.{final_level} 에 도달했습니다! 🎊",
                         allowed_mentions=ALLOW_NO_PING,
                     )
@@ -2344,13 +2371,13 @@ async def on_message(message):
         if quest_completed_now:
             log_ch = await get_channel_from_cfg(message.guild, cfg, "log_channel_id", LOG_CHANNEL_ID)
             if log_ch:
-                await log_ch.send(
+                await delivery.notify(log_ch,
                     f"[🧾 로그] {message.author.display_name} 님 텍스트 일일 퀘스트 완료! "
                     f"+{reward_xp} XP",
                     allowed_mentions=ALLOW_NO_PING,
                 )
             state = await aget_effective_season_state()
-            await message.channel.send(
+            await delivery.notify(message.channel,
                 embed=completion_embed(strip_title_suffix(message.author.display_name), reward_xp, state),
                 allowed_mentions=ALLOW_NO_PING,
             )
@@ -2958,89 +2985,91 @@ async def ranking(interaction: discord.Interaction):
 @app_commands.guild_only()
 @bot.tree.command(name="출석", description="오늘의 출석을 기록합니다.")
 async def attend(interaction: discord.Interaction):
-    await interaction.response.defer()
-    mark_operation(interaction, "출석 조회", "not_saved")
+    mark_operation(interaction, "출석 응답 확인", "not_saved")
+    acknowledged = await delivery.acknowledge(interaction)
+    interaction.extras["attendance_unacknowledged"] = not acknowledged
+    mark_operation(interaction, "출석 조회")
     uid = str(interaction.user.id)
-    now = datetime.now(KST)
-    today_str = now.strftime("%Y-%m-%d")
-    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
-    week = get_week_key_kst(now)
-    month = get_month_key_kst(now)
-
-    await touch_member_activity(uid)
-    gain = 0
-    level_up = False
-    final_level = 1
-
+    _ACTIVITY_OBSERVED_TS[uid] = time.time()
+    await SEASON_GATE.wait_available()
     async with get_user_state_lock(uid):
+        now = datetime.now(KST)
+        today_str = now.strftime("%Y-%m-%d")
+        yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+        week = get_week_key_kst(now)
+        month = get_month_key_kst(now)
         gain = season_policy.reward(ATTENDANCE_EXP_REWARD)
         ud = normalize_attendance_record(await aget_attendance_user(uid))
         prev_last = ud.get("last_date", "")
-
-        if prev_last == today_str:
-            mark_operation(interaction, "출석 결과 재표시", "saved")
-            ue = await aget_user_exp(uid)
-            return await interaction.followup.send(
-                embed=attendance_embed(interaction.user, ud, ue.get("exp", 0),
-                                       get_level_progress, season_policy.cap(), already=True),
-                **({"view": view} if (view := recovery_view(uid, ud)) is not None else {}))
-
-        season = await aget_effective_season_state()
-        ud["recovery"] = recovery_offer(ud, today_str, season_policy.recovery_season(season))
-        ud["recovered_cost"] = 0
-        ud["daily_gain"] = gain
-        new_streak = ud["streak"] + 1 if prev_last == yesterday else 1
-
-        ud["streak"] = new_streak
-        ud["last_date"] = today_str
-        ud["total_days"] = _safe_int(ud.get("total_days", 0), 0) + 1
-        ud.setdefault("weekly", {})[week] = _safe_int(ud["weekly"].get(week, 0), 0) + 1
-        ud.setdefault("monthly", {})[month] = _safe_int(ud["monthly"].get(month, 0), 0) + 1
-
         ue = await aget_user_exp(uid)
-        prev_level = calculate_level(ue.get("exp", 0))
-        final_level = prev_level
-        attendance_updates: dict[str, object] = {
-            f"{ATTENDANCE_DB_KEY}/{uid}": ud,
-        }
-        if gain > 0:
-            ue["exp"] = max(0, _safe_int(ue.get("exp", 0), 0)) + gain
-            final_level = calculate_level(ue["exp"])
-            ue["level"] = final_level
-            ue["last_activity"] = time.time()
-            attendance_updates[f"exp_data/{uid}"] = ue
+        already = prev_last == today_str
+        if already:
+            mark_operation(interaction, "출석 결과 재표시", "saved")
         else:
-            # 프리시즌에는 EXP 전체 레코드를 덮어쓰지 않고 활동 시각만 갱신합니다.
-            attendance_updates[f"exp_data/{uid}/last_activity"] = time.time()
+            season = season_policy.STATE.get()
+            ud["recovery"] = recovery_offer(ud, today_str, season_policy.recovery_season(season))
+            ud["recovered_cost"] = 0
+            ud["daily_gain"] = gain
+            ud["streak"] = ud["streak"] + 1 if prev_last == yesterday else 1
+            ud["last_date"] = today_str
+            ud["total_days"] += 1
+            ud["weekly"][week] = _safe_int(ud["weekly"].get(week), 0) + 1
+            ud["monthly"][month] = _safe_int(ud["monthly"].get(month), 0) + 1
+            prev_level = calculate_level(ue.get("exp", 0))
+            final_level = prev_level
+            attendance_updates = {f"{ATTENDANCE_DB_KEY}/{uid}": ud}
+            stamp = time.time()
+            if gain > 0:
+                ue["exp"] = max(0, _safe_int(ue.get("exp"), 0)) + gain
+                final_level = calculate_level(ue["exp"])
+                ue.update(level=final_level, last_activity=stamp)
+                attendance_updates[f"exp_data/{uid}"] = ue
+            else:
+                attendance_updates[f"exp_data/{uid}/last_activity"] = stamp
+            mark_operation(interaction, "출석 저장", "saving")
+            await afirebase_root_update_strict(attendance_updates)
+            _ACTIVITY_TOUCH_TS[uid] = stamp
+            mark_operation(interaction, "출석 결과 전송", "saved")
 
-        mark_operation(interaction, "출석 저장", "saving")
-        await afirebase_root_update_strict(attendance_updates)
-        mark_operation(interaction, "출석 후처리", "saved")
-        level_up = final_level > prev_level
+    if not acknowledged:
+        logging.warning("[attendance] recorded despite rejected callback already=%s", already)
+    try:
+        await delivery.result(
+            interaction, acknowledged,
+            embed=attendance_embed(interaction.user, ud, ue.get("exp", 0),
+                                   get_level_progress, season_policy.cap(), already=already),
+            **({"view": view} if (view := recovery_view(uid, ud)) is not None else {}))
+    finally:
+        if already:
+            await touch_member_activity(uid)
+        else:
+            await attendance_postprocess(interaction, gain, final_level, final_level > prev_level)
 
+
+async def attendance_postprocess(interaction, gain, final_level, level_up):
+    if gain > 0 and final_level >= SEASON_MAX_LEVEL:
+        try:
+            await maybe_award_level100(interaction.user, final_level, reason="attendance")
+        except Exception:
+            logging.exception("[attendance] title award failed")
+    try:
+        await update_role_and_nick(interaction.user, final_level)
+    except Exception:
+        logging.exception("[attendance] nickname refresh failed")
     if level_up:
-        cfg = await aget_guild_config(interaction.guild.id)
-        announce = await get_channel_from_cfg(
-            interaction.guild, cfg, "levelup_channel_id", LEVELUP_ANNOUNCE_CHANNEL
-        )
-        if announce:
-            try:
-                await announce.send(
+        try:
+            cfg = await aget_guild_config(interaction.guild.id)
+            announce = await get_channel_from_cfg(
+                interaction.guild, cfg, "levelup_channel_id", LEVELUP_ANNOUNCE_CHANNEL
+            )
+            if announce:
+                await delivery.notify(announce,
                     f"🎉 {interaction.user.display_name} 님이 시즌 Lv.{final_level} 에 도달했습니다! 🎊",
                     allowed_mentions=ALLOW_NO_PING,
                 )
-            except Exception:
-                pass
-
-    if gain > 0 and final_level >= SEASON_MAX_LEVEL:
-        await maybe_award_level100(interaction.user, final_level, reason="attendance")
-
-    await update_role_and_nick(interaction.user, final_level)
-    mark_operation(interaction, "출석 결과 전송")
-    await interaction.followup.send(
-        embed=attendance_embed(interaction.user, ud, ue.get("exp", 0),
-                               get_level_progress, season_policy.cap()),
-        **({"view": view} if (view := recovery_view(uid, ud)) is not None else {}))
+        except Exception as error:
+            if not delivery.limited(error):
+                logging.exception("[attendance] level notice failed")
 
 
 @bot.listen("on_interaction")
@@ -3054,7 +3083,9 @@ async def attendance_recovery_interaction(interaction: discord.Interaction):
     uid, offered_date = parts[2:]
     if str(interaction.user.id) != uid or interaction.guild is None:
         return await interaction.response.send_message("본인의 출석만 복구할 수 있어요.", ephemeral=True)
-    await interaction.response.defer()
+    if not await delivery.acknowledge(interaction):
+        logging.warning("[attendance] recovery not charged, rejected callback")
+        return
     mark_operation(interaction, "출석 복구 확인", "not_saved")
     try:
         async with get_user_state_lock(uid):
@@ -3087,18 +3118,21 @@ async def attendance_recovery_interaction(interaction: discord.Interaction):
 @app_commands.guild_only()
 @bot.tree.command(name="출석랭킹", description="출석 랭킹을 확인합니다.")
 async def attend_ranking(interaction: discord.Interaction):
-    await interaction.response.defer()
-    data = await aget_attendance_data()
+    mark_operation(interaction, "출석랭킹 응답 확인", "read_only")
+    acknowledged = await delivery.acknowledge(interaction)
+    interaction.extras["attendance_unacknowledged"] = not acknowledged
+    mark_operation(interaction, "출석랭킹 조회")
+    data = await asyncio.wait_for(aget_attendance_data(), timeout=20)
     if not isinstance(data, dict):
         data = {}
-    current_member_ids = {
-        str(member.id) for member in interaction.guild.members if not member.bot
+    members = {
+        str(member.id): member for member in interaction.guild.members if not member.bot
     }
     ranked = sorted(
         [
             (str(uid), ud)
             for uid, ud in data.items()
-            if str(uid) in current_member_ids and isinstance(ud, dict)
+            if str(uid) in members and isinstance(ud, dict)
         ],
         key=lambda item: (
             -_safe_int(item[1].get("total_days", 0), 0),
@@ -3108,13 +3142,7 @@ async def attend_ranking(interaction: discord.Interaction):
 
     lines = []
     for idx, (uid, ud) in enumerate(ranked[:10], start=1):
-        member = interaction.guild.get_member(int(uid)) if uid.isdigit() else None
-        if member is None and uid.isdigit():
-            try:
-                member = await interaction.guild.fetch_member(int(uid))
-            except Exception:
-                member = None
-        name = member.display_name if member else "Unknown"
+        name = members[uid].display_name
         lines.append(
             f"{idx}위. {strip_title_suffix(name)} - "
             f"누적 {_safe_int(ud.get('total_days', 0), 0)}일 / "
@@ -3134,7 +3162,8 @@ async def attend_ranking(interaction: discord.Interaction):
     )
     if my_rank:
         embed.add_field(name="📍 내 순위", value=my_rank, inline=False)
-    await interaction.followup.send(embed=embed)
+    mark_operation(interaction, "출석랭킹 전송")
+    await delivery.result(interaction, acknowledged, embed=embed)
     
 # =========================
 # Attendance Admin Commands
@@ -3157,6 +3186,7 @@ async def attendance_edit(
     streak: int,
     last_date: str | None = None,
 ):
+    await interaction.response.defer(ephemeral=True)
     uid = str(member.id)
     async with get_user_state_lock(uid):
         ud = normalize_attendance_record(await aget_attendance_user(uid))
@@ -3169,14 +3199,14 @@ async def attendance_edit(
                 ud["last_date"] = ""
             else:
                 if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", ld):
-                    return await interaction.response.send_message(
+                    return await interaction.followup.send(
                         "❌ last_date 형식이 올바르지 않습니다. 예: 2026-02-24",
                         ephemeral=True,
                     )
                 try:
                     datetime.strptime(ld, "%Y-%m-%d")
                 except Exception:
-                    return await interaction.response.send_message(
+                    return await interaction.followup.send(
                         "❌ last_date 값이 유효한 날짜가 아닙니다.",
                         ephemeral=True,
                     )
@@ -3186,7 +3216,7 @@ async def attendance_edit(
         ud["recovered_cost"] = 0
         await aset_attendance_user(uid, ud)
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"✅ {member.mention} 출석 수정 완료\n"
         f"- 누적: {ud['total_days']}일\n"
         f"- 연속: {ud['streak']}일\n"
@@ -4750,6 +4780,9 @@ def _http_retry_after_seconds(error: Exception) -> float | None:
             pass
 
     return None
+
+
+delivery = DiscordDelivery(_http_retry_after_seconds)
 
 
 def _login_backoff_seconds(failure_count: int, *, base: int, cap: int) -> int:
