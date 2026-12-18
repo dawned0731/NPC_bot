@@ -58,11 +58,155 @@ class MainIntegrationTests(unittest.IsolatedAsyncioTestCase):
         for p in reversed(self.stack):
             p.stop()
 
-    def interaction(self):
-        return SimpleNamespace(extras={}, guild=self.guild,
-            user=SimpleNamespace(id=42, display_name='테스트', display_avatar=SimpleNamespace(url='https://example.com/a.png')),
+    def interaction(self, command='출석'):
+        return SimpleNamespace(extras={}, guild=self.guild, channel=self.channel, command=SimpleNamespace(name=command),
+            user=SimpleNamespace(id=42, bot=False, display_name='테스트', display_avatar=SimpleNamespace(url='https://example.com/a.png')),
             response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()),
-            followup=SimpleNamespace(send=AsyncMock()))
+            followup=SimpleNamespace(send=AsyncMock()), edit_original_response=AsyncMock())
+
+    def http_error(self, status=429, retry=30):
+        response = SimpleNamespace(status=status, reason='error', headers={'Retry-After': str(retry)})
+        return self.main.discord.HTTPException(response, 'blocked')
+
+    async def test_429_checkin_saved_once_ranking_and_delayed_delivery(self):
+        m = self.main
+        m.update_role_and_nick = AsyncMock()
+        m.get_channel_from_cfg = AsyncMock(return_value=None)
+        self.db.root['exp_data']['42']['exp'] = 0
+        i, duplicate, ranking = self.interaction(), self.interaction(), self.interaction('출석랭킹')
+        self.guild.get_member = lambda uid: i.user
+        self.guild.members = [i.user]
+        i.response.defer.side_effect = self.http_error(retry=0.2)
+        await asyncio.gather(m.attend.callback(i), m.attend.callback(duplicate))
+        self.assertEqual(self.db.root[m.ATTENDANCE_DB_KEY]['42']['total_days'], 1)
+        self.assertEqual(self.db.root['exp_data']['42']['exp'], 12000)
+        self.assertEqual(len(m.delivery.pending), 1)
+        await m.attend_ranking.callback(ranking)
+        self.assertEqual(len(m.delivery.pending), 2)
+        self.channel.send.assert_not_awaited()
+        i.followup.send.assert_not_awaited()
+        duplicate.response.defer.assert_not_awaited()
+        ranking.response.defer.assert_not_awaited()
+        self.assertTrue(m.delivery.paused())
+        await asyncio.gather(*m.delivery.pending.values())
+        self.assertEqual(self.channel.send.await_count, 2)
+        self.assertEqual({call.kwargs['embed'].title for call in self.channel.send.await_args_list},
+                         {'오늘의 출석', '🏅 출석 랭킹'})
+
+    async def test_rank_429_delivers_actual_ranking_after_backoff(self):
+        m = self.main
+        i = self.interaction('출석랭킹')
+        self.guild.members = [i.user, SimpleNamespace(id=43, bot=False, display_name='회원')]
+        self.guild.get_member = lambda uid: i.user
+        self.db.root[m.ATTENDANCE_DB_KEY] = {
+            '42': {'total_days': 10, 'streak': 3}, '43': {'total_days': 10, 'streak': 4},
+            '44': {'total_days': 500}, '45': 'malformed'}
+        i.response.defer.side_effect = self.http_error(retry=0)
+        await m.attend_ranking.callback(i)
+        self.channel.send.assert_not_awaited()
+        await asyncio.gather(*m.delivery.pending.values())
+        embed = self.channel.send.await_args.kwargs['embed']
+        self.assertIn('1위. 회원', embed.description)
+        self.assertIn('2위', embed.fields[0].value)
+        self.assertNotIn('500일', embed.description)
+        self.assertFalse(m.delivery.pending)
+
+    async def test_429_after_commit_retries_result_only(self):
+        m = self.main
+        i = self.interaction()
+        m.update_role_and_nick = AsyncMock(side_effect=RuntimeError('nickname unavailable'))
+        m.get_channel_from_cfg = AsyncMock(return_value=None)
+        i.followup.send.side_effect = self.http_error(retry=0)
+        with self.assertLogs(level='ERROR'):
+            await m.attend.callback(i)
+        await asyncio.gather(*m.delivery.pending.values())
+        i.edit_original_response.assert_awaited_once()
+        self.channel.send.assert_not_awaited()
+        self.assertEqual(self.db.root[m.ATTENDANCE_DB_KEY]['42']['total_days'], 1)
+
+    async def test_403_does_not_publish_fallback_or_charge_recovery_on_429(self):
+        m = self.main
+        i = self.interaction()
+        i.response.defer.side_effect = self.http_error(status=403)
+        before = copy.deepcopy(self.db.root)
+        with self.assertRaises(m.discord.HTTPException):
+            await m.attend.callback(i)
+        i.data = {'custom_id': 'attendance:recover:42:2026-11-30'}
+        i.response.defer.side_effect = self.http_error()
+        await m.attendance_recovery_interaction(i)
+        self.assertEqual(self.db.root, before)
+        self.channel.send.assert_not_awaited()
+
+    async def test_checkin_waits_for_short_season_probe(self):
+        m = self.main
+        m.update_role_and_nick = AsyncMock()
+        m.get_channel_from_cfg = AsyncMock(return_value=None)
+        async with m.SEASON_GATE.exclusive():
+            task = asyncio.create_task(m.attend.callback(self.interaction()))
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+        await task
+        self.assertEqual(self.db.root[m.ATTENDANCE_DB_KEY]['42']['total_days'], 1)
+
+    async def test_no_fallback_after_lost_access(self):
+        m = self.main
+        i = self.interaction('출석랭킹')
+        self.guild.get_member = lambda uid: i.user
+        i.response.defer.side_effect = self.http_error(retry=0)
+        await m.attend_ranking.callback(i)
+        self.channel.permissions_for = lambda member: SimpleNamespace(view_channel=False)
+        await asyncio.gather(*m.delivery.pending.values())
+        self.channel.send.assert_not_awaited()
+
+    async def test_long_retry_after_never_shortened_and_no_rest_retry(self):
+        m = self.main
+        i = self.interaction()
+        i.response.defer.side_effect = self.http_error(retry=600)
+        start = m.time.monotonic()
+        self.assertFalse(await m.delivery.acknowledge(i))
+        self.assertGreaterEqual(m.delivery.callback_until, start + 600)
+        m.delivery.limited(self.http_error(retry=1))
+        self.assertGreaterEqual(m.delivery.rest_until, start + 600)
+        await m.delivery.notify(self.channel, 'notice')
+        await asyncio.sleep(0)
+        self.channel.send.assert_not_awaited()
+        m.delivery.sender.cancel()
+        await asyncio.gather(m.delivery.sender, return_exceptions=True)
+
+    async def test_vc_rewards_grouped_and_no_lost_xp_on_429(self):
+        m = self.main
+        members = [SimpleNamespace(id=n, bot=False, display_name=str(n)) for n in range(50, 55)]
+        self.guild.voice_channels = [SimpleNamespace(id=9999, category=None, members=members)]
+        self.guild.stage_channels = []
+        m.get_channel_from_cfg = AsyncMock(return_value=self.channel)
+        m.update_role_and_nick = AsyncMock()
+        self.channel.send.side_effect = [self.http_error(retry=0), None]
+        self.db.root['mission_data'] = {
+            str(member.id): {'date': '2026-11-30', 'repeat_vc': {'minutes': 14}} for member in members}
+        with patch.object(type(m.bot), 'guilds', new=property(lambda _: [self.guild])):
+            await m.repeat_vc_mission_task.coro()
+        self.channel.send.assert_awaited_once()
+        self.assertEqual(self.channel.send.await_args.args[0].count('1500XP'), 5)
+        await m.delivery.sender
+        self.assertEqual(self.channel.send.await_count, 2)
+        for member in members:
+            self.assertEqual(self.db.root['exp_data'][str(member.id)]['exp'], 1500)
+
+    async def test_title_retry_uses_latest_equipped_title(self):
+        m = self.main
+        member = SimpleNamespace(id=42, guild=self.guild, bot=False, display_name='테스트',
+                                 edit=AsyncMock(side_effect=[self.http_error(), None]))
+        self.guild.get_member = lambda uid: member
+        m.aget_equipped_title_text = AsyncMock(side_effect=['이전', '현재'])
+        self.assertFalse(await m.apply_member_title(member, 1))
+        self.assertIn((1, 42), m._PENDING_TITLES)
+        await m.voice_count_channel_task.coro()
+        member.edit.assert_awaited_once()
+        m.delivery.rest_until = 0
+        with patch.object(m.bot, 'get_guild', return_value=self.guild):
+            await m.voice_count_channel_task.coro()
+        self.assertIn('현재', member.edit.await_args.kwargs['nick'])
+        self.assertFalse(m._PENDING_TITLES)
 
     async def test_full_module_commands_serialize_and_expected_features_remain(self):
         commands = {c.name: c for c in self.main.bot.tree.get_commands()}

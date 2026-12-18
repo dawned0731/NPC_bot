@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import discord
+from discord_delivery import DiscordDelivery
 from attendance_ui import apply_recovery, recovery_offer, attendance_embed, recovery_view
 
 
@@ -96,7 +97,10 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
                    get_week_key_kst=lambda n: 'week', get_month_key_kst=lambda n: 'month',
                    aseason_xp_enabled=AsyncMock(return_value=True), touch_member_activity=AsyncMock(),
                    get_user_state_lock=lambda uid: asyncio.Lock(),
-                   normalize_attendance_record=lambda r: r, _safe_int=lambda n, d: int(n),
+                   normalize_attendance_record=lambda r: r, _safe_int=lambda n, d: int(n or d),
+                   _ACTIVITY_OBSERVED_TS={}, _ACTIVITY_TOUCH_TS={}, logging=logging,
+                   delivery=DiscordDelivery(lambda error: None), attendance_postprocess=AsyncMock(),
+                   SEASON_GATE=SimpleNamespace(wait_available=AsyncMock()),
                    aget_attendance_user=AsyncMock(side_effect=lambda uid: copy.deepcopy(record)),
                    aget_user_exp=AsyncMock(side_effect=lambda uid: copy.deepcopy(xp)),
                    aget_effective_season_state=AsyncMock(return_value={'current_season_id': 'fall'}),
@@ -110,7 +114,7 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
         season_policy.bind({'first_season_started': True, 'status': 'regular'})
         env['season_policy'] = season_policy
         exec(compile(ast.Module(body=[node], type_ignores=[]), 'main.py', 'exec'), env)
-        interaction = SimpleNamespace(extras={}, user=SimpleNamespace(id=42, display_name='테스트',
+        interaction = SimpleNamespace(extras={}, command=SimpleNamespace(name='출석'), user=SimpleNamespace(id=42, display_name='테스트',
                                       display_avatar=SimpleNamespace(url='https://example.com/a.png')),
                                       guild=SimpleNamespace(id=1), response=SimpleNamespace(defer=AsyncMock()),
                                       followup=SimpleNamespace(send=send))
@@ -174,6 +178,7 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
             xp.update(updates['exp_data/42'])
 
         env = dict(mark_operation=mark_operation, failure_message=failure_message, discord=discord, datetime=datetime, KST=timezone.utc, logging=logging,
+                   delivery=DiscordDelivery(lambda error: None),
                    get_user_state_lock=lambda uid: lock,
                    normalize_attendance_record=lambda r: r,
                    aget_attendance_user=AsyncMock(side_effect=lambda uid: copy.deepcopy(record)),
